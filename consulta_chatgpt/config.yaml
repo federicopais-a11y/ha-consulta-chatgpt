@@ -1,0 +1,15 @@
+name: Consulta para ChatGPT
+version: "1.0.0"
+slug: consulta_chatgpt
+description: Túnel saliente de OpenAI hacia la conexión de solo consulta. No abre puertos.
+arch: [aarch64]
+startup: application
+boot: auto
+init: false
+hassio_api: false
+homeassistant_api: false
+options: {tunnel_id: "", clave_openai: "", clave_casa: ""}
+schema:
+  tunnel_id: match(^tunnel_[a-z0-9_]+$)
+  clave_openai: password
+  clave_casa: password
