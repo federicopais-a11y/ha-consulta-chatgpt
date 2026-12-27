@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Puente de SOLO CONSULTA entre un asistente (stdio) y el MCP oficial de Home Assistant.
+"""Puente entre un asistente (stdio) y el MCP oficial de Home Assistant.
 
 Uso en la Mac: puente_consulta.py <cuenta>   (claude-code | antigravity | chatgpt)
 Uso en la Pi (túnel de ChatGPT): puente_consulta.py remoto <archivo-con-la-clave> <dirección-de-HA>
-En modo remoto la lista de herramientas es más corta, porque los datos salen de la casa.
+En modo remoto la lista de consulta es más corta, porque los datos salen de la casa, y se suman las
+herramientas de control de controles.py (lista cerrada de equipos). En la Mac sigue siendo solo consulta.
 La clave de cada asistente vive en el Llavero (servicio «home-assistant-ia»), nunca acá.
-Doble cerrojo: HA ofrece /api/mcp en modo solo lectura y este puente además solo deja
-pasar herramientas marcadas readOnlyHint=true.
+Doble cerrojo de la consulta: HA ofrece /api/mcp en modo solo lectura y este puente además solo deja
+pasar a HA herramientas marcadas readOnlyHint=true.
 """
 import json, subprocess, sys, threading, urllib.error, urllib.request
 
@@ -21,6 +22,12 @@ REMOTAS = {"search__search", "history__get_history", "history__search_statistics
 remoto = False
 permitidas = None
 candado = threading.Lock()
+controles = casa = None
+salida = threading.Lock()
+de_a_una = threading.Lock()  # dos órdenes a la vez sobre la casa se pisan
+AYUDA = ("Casa de la familia. Para dar órdenes usá las herramientas casa_*; para historial, las demás. Cuando la persona "
+         "pide una acción concreta sobre un equipo autorizado, ejecutala sin volver a preguntar y contá el estado real "
+         "que devuelve. Si no quedó confirmado, decilo. No hay control de cerraduras, alarmas ni cámaras.")
 
 
 def clave(cuenta):
@@ -78,6 +85,10 @@ def atender(msg, token):
     if m not in METODOS:
         return error(i, "Método no disponible en la conexión de consulta", -32601)
     try:
+        if m == "tools/call" and casa and (msg.get("params") or {}).get("name") in controles.FUNCIONES:
+            p = msg["params"]
+            with de_a_una:
+                return {"jsonrpc": "2.0", "id": i, "result": controles.ejecutar(casa, p["name"], p.get("arguments"))}
         if m == "tools/call":
             with candado:
                 if permitidas is None:
@@ -90,6 +101,10 @@ def atender(msg, token):
             return error(i, "Home Assistant no devolvió respuesta")
         if m == "tools/list" and "result" in r:
             r["result"]["tools"] = [h for h in r["result"]["tools"] if solo_lectura(h)]
+            if casa and not r["result"].get("nextCursor"):
+                r["result"]["tools"] += controles.ESQUEMAS
+        if m == "initialize" and casa and "result" in r:
+            r["result"]["instructions"] = AYUDA
         return r
     except urllib.error.HTTPError as e:
         return error(i, f"Home Assistant respondió {e.code}")
@@ -97,12 +112,23 @@ def atender(msg, token):
         return error(i, f"No se pudo consultar Home Assistant ({type(e).__name__}). ¿La Mac está en el WiFi de casa?")
 
 
+def responder(msg, token):
+    r = atender(msg, token)
+    if r is not None:
+        with salida:
+            sys.stdout.write(json.dumps(r, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
 def main():
-    global remoto, URL
+    global remoto, URL, controles, casa
     if sys.argv[1] == "remoto":
         remoto, URL = True, sys.argv[3].rstrip("/") + "/api/mcp"
         with open(sys.argv[2]) as f:
             token = f.read().strip()
+        import controles as modulo
+        controles = modulo
+        casa = modulo.Casa(sys.argv[3].rstrip("/"), token, abrir)
     else:
         token = clave(sys.argv[1])
     for linea in sys.stdin:
@@ -112,10 +138,11 @@ def main():
             msg = json.loads(linea)
         except ValueError:
             continue
-        r = atender(msg, token)
-        if r is not None:
-            sys.stdout.write(json.dumps(r, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+        # En hilos: una cortina tarda 40 s y no tiene que trabar las consultas
+        h = threading.Thread(target=responder, args=(msg, token))
+        h.start()
+        if msg.get("method") == "initialize":
+            h.join()
 
 
 if __name__ == "__main__":
