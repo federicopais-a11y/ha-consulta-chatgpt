@@ -24,7 +24,6 @@ permitidas = None
 candado = threading.Lock()
 controles = casa = None
 salida = threading.Lock()
-de_a_una = threading.Lock()  # dos órdenes a la vez sobre la casa se pisan
 AYUDA = ("Casa de la familia. Para dar órdenes usá las herramientas casa_*; para historial, las demás. Cuando la persona "
          "pide una acción concreta sobre un equipo autorizado, ejecutala sin volver a preguntar y contá el estado real "
          "que devuelve. Si no quedó confirmado, decilo. No hay control de cerraduras, alarmas ni cámaras.")
@@ -87,8 +86,7 @@ def atender(msg, token):
     try:
         if m == "tools/call" and casa and (msg.get("params") or {}).get("name") in controles.FUNCIONES:
             p = msg["params"]
-            with de_a_una:
-                return {"jsonrpc": "2.0", "id": i, "result": controles.ejecutar(casa, p["name"], p.get("arguments"))}
+            return {"jsonrpc": "2.0", "id": i, "result": controles.ejecutar(casa, p["name"], p.get("arguments"))}
         if m == "tools/call":
             with candado:
                 if permitidas is None:
@@ -113,7 +111,10 @@ def atender(msg, token):
 
 
 def responder(msg, token):
-    r = atender(msg, token)
+    try:
+        r = atender(msg, token)
+    except Exception as e:  # p. ej. una respuesta cortada: el asistente siempre recibe contestación
+        r = None if msg.get("id") is None else error(msg["id"], f"Falló el puente ({type(e).__name__})")
     if r is not None:
         with salida:
             sys.stdout.write(json.dumps(r, ensure_ascii=False) + "\n")

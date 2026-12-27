@@ -5,7 +5,7 @@ archivo no se controla nada. Además, este código fija qué clase de entidad ad
 alguien agregue una cerradura o un interruptor cualquiera a la lista, se rechaza.
 Toda orden se verifica releyendo el estado en Home Assistant.
 """
-import json, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import http.client, json, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
 
 LISTA = "/local/chatgpt_permitidos.json"
 # Candado independiente de la lista: qué entidades acepta cada tipo
@@ -18,7 +18,8 @@ FORMA = {
     "escena": r"(scene|script)\.[a-z0-9_]+",
 }
 ENLACES = ("open.spotify.com", "tidal.com", "listen.tidal.com", "www.deezer.com", "deezer.com")
-MUERTOS = ("unavailable", "unknown", None)
+APAGADA = ("off", "unavailable", "unknown", "standby", None)
+FALLAS = (urllib.error.URLError, http.client.HTTPException, OSError, ValueError)
 
 
 class Rechazo(Exception):
@@ -41,6 +42,7 @@ def limpio(t):
 class Casa:
     def __init__(self, base, token, abrir):
         self.base, self.token, self.abrir = base, token, abrir
+        self.movida = {}  # cortina -> (número de orden, hora)
 
     # ---------- Home Assistant ----------
     def pedir(self, ruta, datos=None):
@@ -66,7 +68,7 @@ class Casa:
         try:
             with self.abrir(urllib.request.Request(self.base + LISTA), timeout=20) as r:
                 cruda = json.loads(r.read().decode())
-        except (urllib.error.URLError, ValueError, OSError):
+        except FALLAS:
             raise Rechazo("No pude leer la lista de equipos autorizados; no se controla nada.")
         equipos = []
         for e in cruda.get("equipos", []):
@@ -100,20 +102,27 @@ class Casa:
         nombres = ", ".join(f'{e["nombre"]} ({e.get("habitacion", "-")})' for e in propios)
         raise Rechazo(f"«{objetivo}» no está autorizado o no existe. Disponibles: {nombres or 'ninguno'}.")
 
-    def esperar(self, controles, plazo, quieto=3):
+    def esperar(self, controles, plazo, quieto=3, sin_conexion_vale=()):
         """controles: {entidad: función(estado) -> bool}. Confirma solo si la condición se sostiene `quieto`
-        segundos: varios equipos informan el destino antes de llegar. Devuelve (estados finales, cumplidos)."""
-        fin, finales, desde = time.time() + plazo, {}, {}
+        segundos entre lecturas: varios equipos informan el destino antes de llegar. Un equipo sin conexión
+        nunca cuenta como confirmado, salvo una tele a la que se le pidió apagarse."""
+        fin, finales, desde, ok = time.time() + plazo, {}, {}, set()
         while True:
-            ahora = time.time()
             for ent, prueba in controles.items():
-                finales[ent] = self.estado(ent)
-                if prueba(finales[ent]):
-                    desde.setdefault(ent, ahora)
+                try:
+                    finales[ent] = self.estado(ent)
+                except FALLAS:
+                    finales[ent] = {"state": None, "attributes": {}}
+                leido = time.time()
+                vivo = finales[ent]["state"] not in ("unavailable", None) or ent in sin_conexion_vale
+                if vivo and prueba(finales[ent]):
+                    desde.setdefault(ent, leido)
+                    if leido - desde[ent] >= quieto:
+                        ok.add(ent)
                 else:
                     desde.pop(ent, None)
-            ok = {ent for ent, t in desde.items() if ahora - t >= quieto}
-            if len(ok) == len(controles) or ahora >= fin:
+                    ok.discard(ent)
+            if len(ok) == len(controles) or time.time() >= fin:
                 return finales, ok
             time.sleep(1.5)
 
@@ -121,17 +130,17 @@ class Casa:
         print("control:", texto, file=sys.stderr, flush=True)
         try:
             self.orden("logbook.log", {"name": "ChatGPT", "message": texto[:250]})
-        except (urllib.error.URLError, OSError, ValueError):
+        except FALLAS:
             pass
 
-    def correr(self, ordenes, plazo, quieto=3):
+    def correr(self, ordenes, plazo, quieto=3, sin_conexion_vale=()):
         """ordenes: [(equipo, entidad, servicio, datos, prueba)]. Manda de a una y verifica todas juntas."""
         antes = {ent: self.estado(ent) for _, ent, _, _, _ in ordenes}
         salida, controles = [], {}
         for equipo, ent, servicio, datos, prueba in ordenes:
             fila = {"equipo": equipo, "antes": resumen(antes[ent])}
             salida.append((fila, ent))
-            if antes[ent]["state"] == "unavailable":
+            if antes[ent]["state"] in ("unavailable", None) and ent not in sin_conexion_vale:
                 fila.update(resultado="sin conexión: no se mandó la orden", confirmado=False)
                 continue
             try:
@@ -139,11 +148,11 @@ class Casa:
                 controles[ent] = prueba
             except urllib.error.HTTPError as e:
                 fila.update(resultado=f"Home Assistant rechazó la orden ({e.code})", confirmado=False)
-            except (urllib.error.URLError, OSError):
+            except FALLAS:
                 fila.update(resultado="sin respuesta de Home Assistant al mandar la orden", confirmado=False)
-        finales, ok = self.esperar(controles, plazo, quieto) if controles else ({}, set())
+        finales, ok = self.esperar(controles, plazo, quieto, sin_conexion_vale) if controles else ({}, set())
         for fila, ent in salida:
-            if ent in controles:
+            if ent in controles and "resultado" not in fila:
                 fila.update(despues=resumen(finales[ent]), confirmado=ent in ok,
                             resultado="confirmado" if ent in ok else
                             "orden enviada pero el estado todavía no coincide; consultar de nuevo con casa_estado")
@@ -165,6 +174,11 @@ def resumen(e):
     if len(a.get("group_members") or []) > 1:
         r["agrupado_con"] = a["group_members"]
     return r
+
+
+def volumen_es(s, n):
+    v = s["attributes"].get("volume_level")
+    return v is not None and round(v * 100) == n
 
 
 def pct(v, que):
@@ -205,25 +219,31 @@ def h_cortinas(casa, a):
     if accion not in meta:
         raise Rechazo("Acción de cortinas: abrir, cerrar, detener o posicion.")
     destino = pct(a.get("porcentaje"), "porcentaje") if accion == "posicion" else meta[accion]
-    ordenes = []
+    ordenes, mias = [], {}
     for e in elegidos:
         for ent in e["entidades"]:
+            numero, hora = casa.movida.get(ent, (0, 0))
+            casa.movida[ent] = (numero + 1, time.time())
+            mias[ent] = numero + 1
             if accion == "detener":
                 ordenes.append((e["nombre"], ent, "cover.stop_cover", {},
                                 lambda s: s["state"] not in ("opening", "closing")))
-            else:
-                ordenes.append((e["nombre"], ent, "cover.set_cover_position", {"position": destino},
-                                lambda s, d=destino: s["state"] not in ("opening", "closing")
-                                and s["attributes"].get("current_position") is not None
-                                and abs(s["attributes"]["current_position"] - d) <= 3))
-    inicio = time.time()
+                continue
+            # Una orden mandada mientras la cortina se mueve puede perderse: primero se frena
+            if time.time() - hora < 45:
+                try:
+                    casa.orden("cover.stop_cover", {"entity_id": ent})
+                    time.sleep(1.5)
+                except FALLAS:
+                    pass
+            ordenes.append((e["nombre"], ent, "cover.set_cover_position", {"position": destino},
+                            lambda s, d=destino: s["state"] not in ("opening", "closing")
+                            and s["attributes"].get("current_position") is not None
+                            and abs(s["attributes"]["current_position"] - d) <= 3))
     filas = casa.correr(ordenes, 50, 4 if accion == "detener" else 10)
-    # Una orden mandada mientras la cortina todavía se movía puede perderse: se repite una sola vez
-    if time.time() - inicio < 25:
-        fallidas = [n for n, f in enumerate(filas) if not f["confirmado"] and "despues" in f]
-        if fallidas:
-            for n, nueva in zip(fallidas, casa.correr([ordenes[n] for n in fallidas], 25, 10)):
-                filas[n] = {**nueva, "antes": filas[n]["antes"]}
+    for fila, orden in zip(filas, ordenes):
+        if casa.movida[orden[1]][0] != mias[orden[1]]:
+            fila.update(confirmado=False, resultado="la reemplazó una orden posterior")
     r = {"cortinas": filas}
     notas = sorted({e["nota"] for e in elegidos if e.get("nota")})
     if notas:
@@ -251,7 +271,8 @@ def h_luces(casa, a):
             datos = {"brightness_pct": brillo} if brillo is not None and modos != ["onoff"] else {}
             ordenes.append((e["nombre"], ent, "light.turn_on", datos,
                             lambda s, b=datos.get("brightness_pct"): s["state"] == "on" and (
-                                b is None or abs(round((s["attributes"].get("brightness") or 0) / 2.55) - b) <= 3)))
+                                b is None or (s["attributes"].get("brightness") is not None
+                                             and abs(round(s["attributes"]["brightness"] / 2.55) - b) <= 3))))
     r = {"luces": casa.correr(ordenes, 12)}
     if brillo is not None:
         r["nota"] = "Las luces que solo prenden y apagan ignoran el brillo."
@@ -285,7 +306,8 @@ def h_clima(casa, a):
                                 lambda s, m=elegido: s["state"] == m))
             if temp is not None:
                 ordenes.append((e["nombre"], ent, "climate.set_temperature", {"temperature": temp},
-                                lambda s, t=temp: s["attributes"].get("temperature") == t))
+                                lambda s, t=temp, m=elegido: s["attributes"].get("temperature") == t
+                                and (m is None or s["state"] == m)))
     filas = (casa.correr(previas, 20) if previas else []) + (casa.correr(ordenes, 20) if ordenes else [])
     r = {"clima": filas}
     notas = sorted({e["nota"] for e in elegidos if e.get("nota")})
@@ -304,33 +326,37 @@ def h_tele(casa, a):
         interruptor = e["entidades"][0] if e["entidades"] and e["entidades"][0].startswith("switch.") else None
         if accion in ("encender", "apagar"):
             if not interruptor:
-                ordenes.append((e["nombre"], medio, "media_player.turn_on" if accion == "encender" else "media_player.turn_off", {},
-                                lambda s, on=accion == "encender": (s["state"] not in ("off", "unavailable", "standby")) == on))
+                prende = accion == "encender"
+                ordenes.append(casa.correr([(e["nombre"], medio, "media_player.turn_on" if prende else "media_player.turn_off", {},
+                                             lambda s, on=prende: (s["state"] not in APAGADA) == on)], 20,
+                                           sin_conexion_vale=(medio,))[0])
                 continue
             # El interruptor de Casa prende por red; apagada, la tele figura sin conexión y eso es normal
             encender = accion == "encender"
             antes = resumen(casa.estado(medio))
             casa.orden("switch.turn_on" if encender else "switch.turn_off", {"entity_id": interruptor})
-            finales, ok = casa.esperar({medio: lambda s: (s["state"] not in ("off", "unavailable", "standby", None)) == encender},
-                                       40 if encender else 15)
+            finales, ok = casa.esperar({medio: lambda s: (s["state"] not in APAGADA) == encender},
+                                       40 if encender else 15, sin_conexion_vale=() if encender else (medio,))
             ordenes.append({"equipo": e["nombre"], "antes": antes, "despues": resumen(finales[medio]), "confirmado": medio in ok,
                             "resultado": "confirmado" if medio in ok else "orden enviada; la tele no la confirmó"})
             continue
         base = casa.estado(medio)
-        if base["state"] in ("off", "unavailable", "standby", None):
+        if base["state"] in APAGADA:
             ordenes.append({"equipo": e["nombre"], "antes": resumen(base), "confirmado": False,
                             "resultado": "la tele está apagada: primero hay que encenderla"})
             continue
         vol = base["attributes"].get("volume_level")
-        datos, prueba = {}, lambda s: s["state"] not in ("unavailable", None)
+        datos, prueba = {}, lambda s: s["state"] not in APAGADA
         if accion == "volumen":
             n = pct(valor, "valor")
             servicio, datos = "volume_set", {"volume_level": n / 100}
-            prueba = lambda s, n=n: round((s["attributes"].get("volume_level") or -1) * 100) == n
+            prueba = lambda s, n=n: volumen_es(s, n)
         elif accion in ("subir_volumen", "bajar_volumen"):
             servicio = "volume_up" if accion == "subir_volumen" else "volume_down"
-            if vol is not None:
-                prueba = lambda s, v=vol: s["attributes"].get("volume_level") != v
+            sube = accion == "subir_volumen"
+            prueba = lambda s, v=vol, up=sube: (v is not None and s["attributes"].get("volume_level") is not None
+                                                and (s["attributes"]["volume_level"] > v if up
+                                                     else s["attributes"]["volume_level"] < v))
         elif accion in ("silenciar", "quitar_silencio"):
             servicio, datos = "volume_mute", {"is_volume_muted": accion == "silenciar"}
             prueba = lambda s, m=accion == "silenciar": s["attributes"].get("is_volume_muted") == m
@@ -373,7 +399,7 @@ def h_sonos(casa, a):
     nombres = {e["entidades"][0]: e["nombre"] for e in elegidos}
     if volumen is not None:
         volumen = pct(volumen, "volumen")
-    ordenes = []
+    ordenes, previas = [], []
     if accion == "reproducir" and contenido:
         guardado = next((c for c in lista.get("contenidos", [])
                          if normal(contenido) in [normal(c["nombre"])] + [normal(x) for x in c.get("alias", [])]), None)
@@ -391,11 +417,12 @@ def h_sonos(casa, a):
             servicio, datos = "media_player.select_source", {"source": fav}
         if volumen is not None:
             ordenes += [(nombres[x], x, "media_player.volume_set", {"volume_level": volumen / 100},
-                         lambda s, v=volumen: round((s["attributes"].get("volume_level") or -1) * 100) == v) for x in ents]
-            casa.correr(ordenes, 8)
+                         lambda s, v=volumen: volumen_es(s, v)) for x in ents]
+            previas = casa.correr(ordenes, 8)
             ordenes = []
         if len(ents) > 1:
-            casa.orden("media_player.join", {"entity_id": lider, "group_members": ents[1:]})
+            previas += casa.correr([(nombres[lider], lider, "media_player.join", {"group_members": ents[1:]},
+                                     lambda s: set(ents) <= set(s["attributes"].get("group_members") or []))], 12)
         previo = antes["attributes"].get("media_content_id")
         ordenes.append((nombres[lider], lider, servicio, datos,
                         lambda s: s["state"] == "playing" and s["attributes"].get("media_content_id") != previo))
@@ -406,7 +433,7 @@ def h_sonos(casa, a):
         for x in ents:
             titulo = casa.estado(x)["attributes"].get("media_content_id")
             if accion in ("siguiente", "anterior"):
-                prueba = lambda s, t=titulo: s["attributes"].get("media_content_id") != t
+                prueba = lambda s, t=titulo: s["attributes"].get("media_content_id") not in (None, t)
             elif accion in ("pausar", "detener"):
                 prueba = lambda s: s["state"] in ("paused", "idle")
             else:
@@ -417,7 +444,7 @@ def h_sonos(casa, a):
         if volumen is None:
             raise Rechazo("Falta el volumen (0 a 100).")
         ordenes = [(nombres[x], x, "media_player.volume_set", {"volume_level": volumen / 100},
-                    lambda s, v=volumen: round((s["attributes"].get("volume_level") or -1) * 100) == v) for x in ents]
+                    lambda s, v=volumen: volumen_es(s, v)) for x in ents]
         plazo = 10
     elif accion in ("silenciar", "quitar_silencio"):
         m = accion == "silenciar"
@@ -432,12 +459,16 @@ def h_sonos(casa, a):
         plazo = 15
     elif accion == "separar":
         ordenes = [(nombres[x], x, "media_player.unjoin", {},
-                    lambda s: len(s["attributes"].get("group_members") or []) <= 1) for x in ents]
+                    lambda s: s["attributes"].get("group_members") == [s.get("entity_id")]) for x in ents]
         plazo = 15
     else:
         raise Rechazo("Acción de Sonos: reproducir, continuar, pausar, detener, siguiente, anterior, volumen, "
                       "silenciar, quitar_silencio, agrupar o separar.")
-    r = {"sonos": casa.correr(ordenes, plazo, 4)}
+    filas = casa.correr(ordenes, plazo, 4)
+    r = {"sonos": previas + filas}
+    if accion == "reproducir" and contenido:
+        r["nota"] = ("«Confirmado» quiere decir que empezó a sonar algo distinto de lo anterior; comparar el título "
+                     "para saber si es lo pedido.")
     casa.anotar(f"sonos {accion} {contenido or ''}: " + ", ".join(nombres.values()))
     return r
 
@@ -464,9 +495,13 @@ def h_escena(casa, a):
     antes = casa.estado(ent)
     if antes["state"] in ("unavailable", None):
         raise Rechazo(f"«{e['nombre']}» no está disponible en Home Assistant.")
-    marca = (antes["state"], antes["attributes"].get("last_triggered"))
+    es_script = ent.startswith("script.")
+    if es_script and antes["state"] == "on":
+        return {"escena": e["nombre"], "confirmado": False, "resultado": "ya se está ejecutando: no se volvió a mandar"}
+    campo = (lambda s: s["attributes"].get("last_triggered")) if es_script else (lambda s: s["state"])
+    marca = campo(antes)
     casa.orden(ent.split(".")[0] + ".turn_on", {"entity_id": ent})
-    finales, ok = casa.esperar({ent: lambda s: (s["state"], s["attributes"].get("last_triggered")) != marca}, 10)
+    finales, ok = casa.esperar({ent: lambda s: campo(s) not in (None, marca)}, 10, 0)
     casa.anotar("escena: " + e["nombre"])
     return {"escena": e["nombre"], "confirmado": ent in ok,
             "resultado": "Home Assistant la ejecutó" if ent in ok else "orden enviada sin confirmación",
@@ -534,6 +569,6 @@ def ejecutar(casa, nombre, argumentos):
         datos, mal = FUNCIONES[nombre](casa, a), False
     except Rechazo as e:
         datos, mal = {"rechazado": str(e)}, True
-    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as e:
+    except Exception as e:  # cualquier falla tiene que contestarse, nunca dejar el pedido colgado
         datos, mal = {"error": f"No se pudo completar ({type(e).__name__}). Consultar el estado antes de repetir."}, True
     return {"content": [{"type": "text", "text": json.dumps(datos, ensure_ascii=False)}], "isError": mal}
